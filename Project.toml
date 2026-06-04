@@ -1,0 +1,10 @@
+name = "Del3D"
+uuid = "4f6bf9a2-5e57-4b32-bf8f-4fb7a560d31d"
+authors = ["del3d port"]
+version = "0.1.0"
+
+[deps]
+Random = "9a3f8284-a2c9-5f02-9a11-84598f02a3c4"
+
+[compat]
+julia = "1.10"
