@@ -49,3 +49,18 @@ Notes:
 - Duplicate detection follows the C code and compares only `x,y,z`, not lifted weight.
 - Dropped-point nearest pointers are recomputed against the final retained finite vertices in power distance.
 - This draft is intended as a kernel for review and extension; add benchmark-driven block storage later.
+
+Benchmarks:
+
+- Allocation microbenchmarks for locate/insert hot-path calls are in `bench/locate_insert_alloc.jl`.
+- Run with:
+
+```julia
+julia --project=. bench/locate_insert_alloc.jl
+```
+
+- To enforce threshold checks (non-zero exit on regression), run:
+
+```julia
+julia --project=. bench/locate_insert_alloc.jl --check
+```

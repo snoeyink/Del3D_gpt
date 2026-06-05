@@ -1,0 +1,20 @@
+# This file is machine-generated - editing it directly is not advised
+
+julia_version = "1.12.6"
+manifest_format = "2.0"
+project_hash = "9833a0c543feb584d5daec9b91f01d6993abc09d"
+
+[[deps.Del3D]]
+deps = ["Random"]
+path = "."
+uuid = "4f6bf9a2-5e57-4b32-bf8f-4fb7a560d31d"
+version = "0.1.0"
+
+[[deps.Random]]
+deps = ["SHA"]
+uuid = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+version = "1.11.0"
+
+[[deps.SHA]]
+uuid = "ea8e919c-243c-51af-8825-aaa63cd721ce"
+version = "0.7.0"
