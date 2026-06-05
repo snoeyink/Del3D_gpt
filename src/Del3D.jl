@@ -22,9 +22,15 @@ export Vertex,
        opposite_corner,
        lifted_weight
 
+const D::Bool = true # debug/audit flag
+const Measure_Alloc::Bool = false   # set true to print per-chunk allocations inside _insert!
+@inline function _dcheck(cond::Bool, msg::AbstractString)
+    D && !cond && throw(AssertionError(msg))
+    return nothing
+end
+
 const NULL_CORNER = typemax(UInt32)
 const NULL_TETRA = typemax(UInt32)
-const D::Bool = true
 
 const STATUS_MASK = UInt16(0x0003)
 const STATUS_FREE = UInt16(0x0000)
@@ -34,167 +40,13 @@ const STATUS_KILLED = UInt16(0x0002)
 const VERT_MASK64 = UInt64(0xffff)
 const OPP_MASK64 = UInt64(0xffff_ffff)
 
-"""
-    Corner(vertex, opposite_corner, flags=0)
+const STACK_SMALL = 64
+const STACK_LARGE = 128
 
-Corner of a tetrahedron. 
-- `opp` is the index of the opposite corner across the shared triangle obtained by removing the current corner.
-- `vertex` is the UInt16 vertex id of the corner's vertex.
+include("stack32.jl") # Stack32, a simple stack type for UInt32 elements, used for internal stacks in _insert!
+include("corner.jl") # Corner type and related functions
+include("geometry.jl") # Vertex and Sphere types and related functions
 
-Vertex ids are zero-based internally; vertex id 0 is the point at infinity.
-Corner ids are also zero-based internally.
-"""
-const CORNER_ACTIVE = UInt16(0x0001)
-const CORNER_FREE   = UInt16(0x0002)
-const CORNER_KILLED = UInt16(0x0004)
-
-struct Corner
-    opp::UInt32
-    vertex::UInt16
-    flags::UInt16
-end
-
-Corner(vertex::Integer, opp::Integer; flags::UInt16=CORNER_ACTIVE) =
-    Corner(UInt32(opp), UInt16(vertex), flags)
-
-vertex(c::Corner)::UInt16 = c.vertex
-opp(c::Corner)::UInt32 = c.opp
-flags(c::Corner)::UInt16 = c.flags
-
-isactive(c::Corner)::Bool = (c.flags & CORNER_ACTIVE) != 0
-isfree(c::Corner)::Bool = (c.flags & CORNER_FREE) != 0
-iskilled(c::Corner)::Bool = (c.flags & CORNER_KILLED) != 0
-
-with_vertex(c::Corner, v::Integer) = Corner(c.opp, UInt16(v), c.flags)
-
-with_opp(c::Corner, o::Integer) = Corner(UInt32(o), c.vertex, c.flags)
-
-with_flags(c::Corner, f::UInt16) = Corner(c.opp, c.vertex, f)
-
-@inline _with_status(c::Corner, s::UInt16)::Corner = with_flags(c, (c.flags & ~STATUS_MASK) | s)
-
-@inline function _dcheck(cond::Bool, msg::AbstractString)
-    D && !cond && throw(AssertionError(msg))
-    return nothing
-end
-
-function Base.show(io::IO, c::Corner)
-    op = opp(c)
-    opstr = op == NULL_CORNER ? "null" : string(Int(op))
-    print(io, "Corner(v=$(c.vertex), opp=$(opstr), flags=0x$(hex(c.flags,4)))")
-end
-
-"""Zero-based tetrahedron number containing zero-based corner `c`."""
-@inline tetra(c::Integer)::Int = Int(c) >>> 2
-
-"""Zero-based local corner index, in 0:3."""
-@inline index(c::Integer)::Int = Int(c) & 0x03
-
-"""Zero-based corner id for tetrahedron `t` and local corner `i`."""
-@inline corner(t::Integer, i::Integer)::UInt32 = UInt32((t << 2) + i)
-
-"""Base corner id of the tetrahedron containing zero-based corner `c`."""
-@inline basecorner(c::Integer)::UInt32 = UInt32(UInt32(c) & 0xfffffffc)
-
-"""Last corner id of the tetrahedron containing zero-based corner `c`."""
-@inline lastcorner(c::Integer)::UInt32 = UInt32(UInt32(c) | 0x03)
-
-# C tables, kept in the same zero-based convention as d3.c.
-const OFFSET = (
-    (0, 0, 0, 0),
-    (1, 1, 1, -3),
-    (2, 2, -2, -2),
-    (3, -1, -1, -1),
-)
-
-const DROP = (
-    (2, 1, 3),
-    (0, 2, 3),
-    (1, 0, 3),
-    (0, 1, 2),
-)
-
-const INVDROP = (
-    (4, 1, 0, 2),
-    (0, 4, 1, 2),
-    (1, 0, 4, 2),
-    (0, 1, 2, 4),
-)
-
-# indoff[i][j][k] in the C code is INDOFF[i+1][j+1][k+1] here.
-const INDOFF = (
-    ((5, 5, 5, 5), (0, -1, 1, 2), (0, -1, -2, 1), (0, -3, -2, -1)),
-    ((1, 0, 2, 3), (5, 5, 5, 5), (-2, 0, -1, 1), (-2, 0, -3, -1)),
-    ((2, 1, 0, 3), (-1, 1, 0, 2), (-1, -2, 0, 1), (-3, -2, 0, -1)),
-    ((1, 2, 3, 0), (1, -1, 2, 0), (-2, -1, 1, 0), (-2, -3, -1, 0)),
-)
-
-@inline _offset(k::Integer, j::Integer)::Int = OFFSET[Int(k) + 1][Int(j) + 1]
-@inline _drop(j::Integer, k::Integer)::Int = DROP[Int(j) + 1][Int(k) + 1]
-@inline _invdrop(i::Integer, j::Integer)::Int = INVDROP[Int(i) + 1][Int(j) + 1]
-@inline _indoff(i::Integer, j::Integer, k::Integer)::Int = INDOFF[Int(i) + 1][Int(j) + 1][Int(k) + 1]
-@inline function _increment(c::Integer)::UInt32
-    next = Int(c) + _offset(1, index(c))
-    _dcheck(next >= 0, "corner increment underflow")
-    return UInt32(next)
-end
-
-"""
-    Vertex(x, y, z; weight=0, original=0)
-
-Finite weighted site. The lifted coordinate is stored as
-`x^2 + y^2 + z^2 - weight`, so integer weights are supported without changing
-the corner algorithm. Coordinates and lifted coordinates are stored as Float64.
-"""
-struct Vertex
-    x::Float64
-    y::Float64
-    z::Float64
-    sq::Float64
-    original::Int32
-end
-
-function Vertex(x::Real, y::Real, z::Real; weight::Real=0, original::Integer=0)
-    xx = Float64(x)
-    yy = Float64(y)
-    zz = Float64(z)
-    ww = Float64(weight)
-    sq = muladd(zz, zz, muladd(yy, yy, xx * xx)) - ww
-    return Vertex(xx, yy, zz, sq, Int32(original))
-end
-
-@inline _infinity_vertex() = Vertex(0.0, 0.0, 0.0, 1.0, Int32(0))
-@inline _is_infinite_vertex_id(v::Integer)::Bool = Int(v) == 0
-@inline lifted_weight(v::Vertex)::Float64 = muladd(v.z, v.z, muladd(v.y, v.y, v.x * v.x)) - v.sq
-
-struct Sphere
-    x::Float64
-    y::Float64
-    z::Float64
-    sq::Float64
-end
-
-Sphere() = Sphere(0.0, 0.0, 0.0, 0.0)
-
-struct DroppedPoint
-    vertex::UInt16
-    nearest::UInt16
-    reason::Symbol
-end
-
-struct DelaunayResult
-    corners::Vector{Corner}
-    vertices::Vector{Vertex}
-    dropped::Vector{DroppedPoint}
-    used_vertices::BitVector
-end
-
-struct LocateResult
-    code::Symbol
-    tetra::Int
-    corner::UInt32
-    steps::Int
-end
 
 mutable struct D3State{R<:AbstractRNG}
     vertices::Vector{Vertex}
@@ -204,10 +56,10 @@ mutable struct D3State{R<:AbstractRNG}
     free_tetra::UInt32
     live_tetra::Int
     max_tetra::Int
-    dfs::Vector{UInt32}
-    idfs::Vector{UInt32}
-    nhbr::Vector{UInt32}
-    kill::Vector{UInt32}
+    dfs::Stack32
+    idfs::Stack32
+    nhbr::Stack32
+    kill::Stack32
     rng::R
     forgetlimit::Int
 end
@@ -254,68 +106,34 @@ end
 
 @inline function _in_opp(st::D3State, i::Integer, c::Integer)::UInt32
     op = _opp(st, c)
-    _dcheck(op != NULL_CORNER, "corner has NULL opposite")
+    D && _dcheck(op != NULL_CORNER, "corner has NULL opposite")
     return UInt32(Int(op) + _indoff(index(c), index(op), i))
 end
 
 @inline function _in_opp(corners::AbstractVector{Corner}, i::Integer, c::Integer)::UInt32
     op = opp(corners[Int(c) + 1])
-    _dcheck(op != NULL_CORNER, "corner has NULL opposite")
+    D && _dcheck(op != NULL_CORNER, "corner has NULL opposite")
     return UInt32(Int(op) + _indoff(index(c), index(op), i))
 end
 
-@inline function _sphere_dot(sp::Sphere, pv::Vertex, sv::Vertex)::Float64
-    dx = pv.x - sv.x
-    dy = pv.y - sv.y
-    dz = pv.z - sv.z
-    dsq = pv.sq - sv.sq
-    return muladd(sp.sq, dsq, muladd(sp.z, dz, muladd(sp.y, dy, sp.x * dx)))
+struct DroppedPoint
+    vertex::UInt16
+    nearest::UInt16
+    reason::Symbol
 end
 
-@inline _det2(a0::Float64, a1::Float64, b0::Float64, b1::Float64)::Float64 = muladd(a0, b1, -(b0 * a1))
-
-function _make_sphere(vertices::Vector{Vertex}, v0id::Integer, v1id::Integer, v2id::Integer, pvid::Integer)::Sphere
-    pv = vertices[Int(pvid) + 1]
-    v0 = vertices[Int(v0id) + 1]
-    v1 = vertices[Int(v1id) + 1]
-    v2 = vertices[Int(v2id) + 1]
-
-    if _is_infinite_vertex_id(v0id)
-        x0 = v0.x; y0 = v0.y; z0 = v0.z; sq0 = v0.sq
-    else
-        x0 = v0.x - pv.x; y0 = v0.y - pv.y; z0 = v0.z - pv.z; sq0 = v0.sq - pv.sq
-    end
-
-    if _is_infinite_vertex_id(v1id)
-        x1 = v1.x; y1 = v1.y; z1 = v1.z; sq1 = v1.sq
-    else
-        x1 = v1.x - pv.x; y1 = v1.y - pv.y; z1 = v1.z - pv.z; sq1 = v1.sq - pv.sq
-    end
-
-    if _is_infinite_vertex_id(v2id)
-        _dcheck(false, "unexpected infinity vertex in v2 position during sphere construction")
-        x2 = v2.x; y2 = v2.y; z2 = v2.z; sq2 = v2.sq
-    else
-        x2 = v2.x - pv.x; y2 = v2.y - pv.y; z2 = v2.z - pv.z; sq2 = v2.sq - pv.sq
-    end
-
-    xy = _det2(x0, x1, y0, y1)
-    xz = _det2(x0, x1, z0, z1)
-    yz = _det2(y0, y1, z0, z1)
-    xs = _det2(x0, x1, sq0, sq1)
-    ys = _det2(y0, y1, sq0, sq1)
-    zs = _det2(z0, z1, sq0, sq1)
-
-    return Sphere(
-        muladd(-y2, zs, muladd(z2, ys, -(sq2 * yz))),
-        muladd(x2, zs, muladd(-z2, xs, sq2 * xz)),
-        muladd(-x2, ys, muladd(y2, xs, -(sq2 * xy))),
-        muladd(x2, yz, muladd(-y2, xz, z2 * xy)),
-    )
+struct DelaunayResult
+    corners::Vector{Corner}
+    vertices::Vector{Vertex}
+    dropped::Vector{DroppedPoint}
+    used_vertices::BitVector
 end
 
-@inline function _equal_xyz(a::Vertex, b::Vertex)::Bool
-    return a.x == b.x && a.y == b.y && a.z == b.z && a.sq == b.sq
+struct LocateResult
+    code::Symbol
+    tetra::Int
+    corner::UInt32
+    steps::Int
 end
 
 function _add_free_range!(st::D3State, lo::Integer, hi::Integer)
@@ -348,7 +166,7 @@ function _start_tetra!(st::D3State)::Int
     next = opp(_at(st, corner(t, 0)))
     st.free_tetra = next == NULL_CORNER ? NULL_TETRA : next
 
-    _dcheck(_dead(st, t), "attempted to reuse an active tetrahedron $t")
+    D && _dcheck(_dead(st, t), "attempted to reuse an active tetrahedron $t")
     _set_tetra_status!(st, t, STATUS_ACTIVE)
     st.live_tetra = t
     if st.max_tetra <= t
@@ -358,7 +176,7 @@ function _start_tetra!(st::D3State)::Int
 end
 
 function _free_tetra!(st::D3State, t::Integer)
-    _dcheck(_tetra_status(st, t) == STATUS_KILLED, "attempted to free a tetrahedron that was not killed: $t")
+    D && _dcheck(_tetra_status(st, t) == STATUS_KILLED, "attempted to free a tetrahedron that was not killed: $t")
     _set_tetra_status!(st, t, STATUS_FREE)
     if st.max_tetra - Int(t) < st.forgetlimit
         _set_opp!(st, corner(t, 0), st.free_tetra == NULL_TETRA ? NULL_CORNER : st.free_tetra)
@@ -375,13 +193,8 @@ function _initialize_state(vertices::Vector{Vertex}; tetra_capacity::Integer, rn
     used = falses(length(vertices))
 
     st = D3State(vertices, corners, spheres, used, NULL_TETRA, 0, 2,
-                 UInt32[], UInt32[], UInt32[], UInt32[], rng, Int(forgetlimit))
-    stack_hint = max(128, 4 * capacity)
-    aux_hint = max(64, capacity)
-    sizehint!(st.dfs, stack_hint)
-    sizehint!(st.idfs, aux_hint)
-    sizehint!(st.nhbr, stack_hint)
-    sizehint!(st.kill, aux_hint)
+                 Stack32(STACK_LARGE), Stack32(STACK_SMALL), Stack32(STACK_LARGE), Stack32(STACK_SMALL), rng, Int(forgetlimit))
+
 
     # Two infinite tetrahedra: [inf, a, b, c] and [a, inf, b, c].
     # They are the two orientations of the same finite triangle coned to infinity.
@@ -483,13 +296,21 @@ function _fill_new_corner!(st::D3State, newbase::Integer, k::Integer, deadbase::
     end
 
     nc = _opp(st, nc)
-    _dcheck(_vertex_id(st, nc) == pvid, "expected to find a new tetrahedron using vertex $(Int(pvid))")
+    D && _dcheck(_vertex_id(st, nc) == pvid, "expected to find a new tetrahedron using vertex $(Int(pvid))")
     newopp = Int(nc) - 3 + _invdrop(i, j)
     _set_corner!(st, Int(newbase) + Int(k), v, newopp)
     return v
 end
 
 function _insert!(st::D3State, pvid::UInt16, p::Integer)
+    if Measure_Alloc
+        _insert_measured!(st, pvid, p)
+    else
+        _insert_core!(st, pvid, p)
+    end
+end
+
+function _insert_core!(st::D3State, pvid::UInt16, p::Integer)
     empty!(st.dfs)
     empty!(st.idfs)
     empty!(st.nhbr)
@@ -506,7 +327,7 @@ function _insert!(st::D3State, pvid::UInt16, p::Integer)
     while !isempty(st.dfs)
         c = pop!(st.dfs)
         pcur = tetra(c)
-        _dcheck(_dead(st, tetra(_opp(st, c))), "dfs stack element has a non-dead neighbor")
+        D && _dcheck(_dead(st, tetra(_opp(st, c))), "dfs stack element has a non-dead neighbor")
         _dead(st, pcur) && continue
 
         d = _sphere_dot(st.spheres[pcur + 1], pv, _vertex(st, _vertex_id(st, lastcorner(c))))
@@ -541,7 +362,7 @@ function _insert!(st::D3State, pvid::UInt16, p::Integer)
     while !isempty(st.idfs)
         c = pop!(st.idfs)
         pcur = tetra(c)
-        _dcheck(_dead(st, tetra(_opp(st, c))), "idfs stack element has a non-dead neighbor")
+        D && _dcheck(_dead(st, tetra(_opp(st, c))), "idfs stack element has a non-dead neighbor")
         _dead(st, pcur) && continue
 
         push!(st.nhbr, _opp(st, c))
@@ -553,7 +374,7 @@ function _insert!(st::D3State, pvid::UInt16, p::Integer)
     while !isempty(st.nhbr)
         deadcorner = pop!(st.nhbr)
         jdead = index(deadcorner)
-        _dcheck(_dead(st, tetra(deadcorner)), "corner on nhbr stack is not dead")
+        D && _dcheck(_dead(st, tetra(deadcorner)), "corner on nhbr stack is not dead")
 
         newbase = Int(_opp(st, _opp(st, deadcorner))) - 3
         deadbase = Int(deadcorner) - jdead
@@ -563,14 +384,113 @@ function _insert!(st::D3State, pvid::UInt16, p::Integer)
         v2 = _fill_new_corner!(st, newbase, 2, deadbase, jdead, pvid)
 
         lastc = newbase + 3
-        c = _opp(st, _opp(st, deadbase + jdead))
-        _dcheck(_vertex_id(st, _in_opp(st, 0, c)) == v0, "v0 does not line up")
-        _dcheck(_vertex_id(st, _in_opp(st, 1, c)) == v1, "v1 does not line up")
-        _dcheck(_vertex_id(st, _in_opp(st, 2, c)) == v2, "v2 does not line up")
-
+        if D
+            c = _opp(st, _opp(st, deadbase + jdead))
+            _dcheck(_vertex_id(st, _in_opp(st, 0, c)) == v0, "v0 does not line up")
+            _dcheck(_vertex_id(st, _in_opp(st, 1, c)) == v1, "v1 does not line up")
+            _dcheck(_vertex_id(st, _in_opp(st, 2, c)) == v2, "v2 does not line up")
+        end
         st.spheres[tetra(lastc) + 1] = _make_sphere(st.vertices, v0, v1, v2, pvid)
     end
 
+    return nothing
+end
+
+function _insert_measured!(st::D3State, pvid::UInt16, p::Integer)
+    alloc_A = @allocated begin
+        empty!(st.dfs)
+        empty!(st.idfs)
+        empty!(st.nhbr)
+        empty!(st.kill)
+        pv = _vertex(st, pvid)
+
+        b = corner(p, 0)
+        push!(st.kill, UInt32(p))
+        _kill_tetra!(st, p)
+        @inbounds for k in 0:3
+            push!(st.dfs, _opp(st, Int(b) + k))
+        end
+    end
+
+    alloc_Bdfs = @allocated begin
+        while !isempty(st.dfs)
+            c = pop!(st.dfs)
+            pcur = tetra(c)
+            D && _dcheck(_dead(st, tetra(_opp(st, c))), "dfs stack element has a non-dead neighbor")
+            _dead(st, pcur) && continue
+
+            d = _sphere_dot(st.spheres[pcur + 1], pv, _vertex(st, _vertex_id(st, lastcorner(c))))
+
+            if d < 0.0
+                _kill_tetra!(st, pcur)
+                push!(st.kill, UInt32(pcur))
+                j = index(c)
+                push!(st.dfs, _opp(st, Int(c) + _offset(1, j)))
+                push!(st.dfs, _opp(st, Int(c) + _offset(2, j)))
+                push!(st.dfs, _opp(st, Int(c) + _offset(3, j)))
+            elseif d > 0.0 || st.spheres[pcur + 1].sq > 0.0
+                push!(st.nhbr, _opp(st, c))
+                tnew = _start_tetra!(st)
+                newlast = corner(tnew, 3)
+                _set_vcn!(st, newlast, pvid, c)
+            else
+                dead_neighbor_t = tetra(_opp(st, c))
+                if st.spheres[dead_neighbor_t + 1].sq == 0.0
+                    push!(st.idfs, c)
+                else
+                    _kill_tetra!(st, pcur)
+                    push!(st.kill, UInt32(pcur))
+                    j = index(c)
+                    push!(st.idfs, _opp(st, Int(c) + _offset(1, j)))
+                    push!(st.idfs, _opp(st, Int(c) + _offset(2, j)))
+                    push!(st.idfs, _opp(st, Int(c) + _offset(3, j)))
+                end
+            end
+        end
+    end
+    alloc_Bidfs = @allocated begin
+        while !isempty(st.idfs)
+            c = pop!(st.idfs)
+            pcur = tetra(c)
+            D && _dcheck(_dead(st, tetra(_opp(st, c))), "idfs stack element has a non-dead neighbor")
+            _dead(st, pcur) && continue
+
+            push!(st.nhbr, _opp(st, c))
+            tnew = _start_tetra!(st)
+            newlast = corner(tnew, 3)
+            _set_vcn!(st, newlast, pvid, c)
+        end
+    end
+
+    alloc_C = @allocated begin
+        while !isempty(st.nhbr)
+            deadcorner = pop!(st.nhbr)
+            jdead = index(deadcorner)
+            D && _dcheck(_dead(st, tetra(deadcorner)), "corner on nhbr stack is not dead")
+
+            newbase = Int(_opp(st, _opp(st, deadcorner))) - 3
+            deadbase = Int(deadcorner) - jdead
+
+            v0 = _fill_new_corner!(st, newbase, 0, deadbase, jdead, pvid)
+            v1 = _fill_new_corner!(st, newbase, 1, deadbase, jdead, pvid)
+            v2 = _fill_new_corner!(st, newbase, 2, deadbase, jdead, pvid)
+
+            lastc = newbase + 3
+            if D 
+                c = _opp(st, _opp(st, deadbase + jdead))
+                D && _dcheck(_vertex_id(st, _in_opp(st, 0, c)) == v0, "v0 does not line up")
+                D && _dcheck(_vertex_id(st, _in_opp(st, 1, c)) == v1, "v1 does not line up")
+                D && _dcheck(_vertex_id(st, _in_opp(st, 2, c)) == v2, "v2 does not line up")
+            end
+            st.spheres[tetra(lastc) + 1] = _make_sphere(st.vertices, v0, v1, v2, pvid)
+        end
+    end
+
+    println("_insert! alloc  A(setup+seed)=", alloc_A,
+            "  Bdfs=", alloc_Bdfs,
+            "  Bidfs=", alloc_Bidfs,
+            "  C(nhbr-wire)=", alloc_C,
+            "  total=", alloc_A + alloc_Bdfs + alloc_Bidfs + alloc_C)
     return nothing
 end
 
@@ -594,7 +514,7 @@ function _compact_corners(st::D3State)::Vector{Corner}
                 c = _at(st, oldc)
                 op = opp(c)
                 opt = old_to_new[tetra(op) + 1]
-                _dcheck(opt >= 0, "active corner points to a non-active tetrahedron")
+                D && _dcheck(opt >= 0, "active corner points to a non-active tetrahedron")
                 newop = corner(opt, index(op))
                 out[outc + 1] = Corner(vertex(c), newop; flags=STATUS_ACTIVE)
                 outc += 1
@@ -841,13 +761,13 @@ function _audit_state(st::D3State; sphere_check::Bool=true)
         b = Int(corner(t, 0))
         for c in b:(b + 3)
             op = _opp(st, c)
-            _dcheck(op != NULL_CORNER, "null opposite at corner $c")
-            _dcheck(_opp(st, op) == UInt32(c), "wrong opp.opp at corner $c")
+            D && _dcheck(op != NULL_CORNER, "null opposite at corner $c")
+            D && _dcheck(_opp(st, op) == UInt32(c), "wrong opp.opp at corner $c")
 
             for j in 0:3
                 j == index(c) && continue
                 k = _in_opp(st, j, c)
-                _dcheck(_vertex_id(st, b + j) == _vertex_id(st, k), "shared face mismatch at corner $c, local vertex $j")
+                D && _dcheck(_vertex_id(st, b + j) == _vertex_id(st, k), "shared face mismatch at corner $c, local vertex $j")
             end
 
             if sphere_check
@@ -859,7 +779,7 @@ function _audit_state(st::D3State; sphere_check::Bool=true)
                     vp = _vertex(st, _vertex_id(st, corner(tetra(k), 3)))
                     _sphere_dot(sp, _vertex(st, _vertex_id(st, c)), vp)
                 end
-                _dcheck(d >= 0.0, "corner vertex lies inside opposite sphere at corner $c")
+                D && _dcheck(d >= 0.0, "corner vertex lies inside opposite sphere at corner $c")
             end
         end
 
@@ -868,7 +788,7 @@ function _audit_state(st::D3State; sphere_check::Bool=true)
             c0inf = _is_infinite_vertex_id(_vertex_id(st, b))
             c1inf = _is_infinite_vertex_id(_vertex_id(st, b + 1))
             if sp.sq < 0.0 || (sp.sq == 0.0 && !(c0inf || c1inf))
-                _dcheck(false, "bad sphere sq for tetrahedron $t: $(sp.sq)")
+                D && _dcheck(false, "bad sphere sq for tetrahedron $t: $(sp.sq)")
             end
         end
     end
@@ -878,21 +798,21 @@ end
 """Check reciprocal opposites and shared-face consistency in a compact corner table."""
 function audit_result(corners::AbstractVector{Corner})::Bool
     D || return true
-    _dcheck(length(corners) % 4 == 0, "corner table length is not a multiple of 4")
+    D && _dcheck(length(corners) % 4 == 0, "corner table length is not a multiple of 4")
     n = length(corners)
     @inbounds for c in 0:(n - 1)
         op = opp(corners[c + 1])
-        _dcheck(op != NULL_CORNER, "opposite corner is NULL at corner $c")
+        D && _dcheck(op != NULL_CORNER, "opposite corner is NULL at corner $c")
         opi = Int(op)
-        _dcheck(opi >= 0 && opi < n, "opposite corner out of range at corner $c")
-        _dcheck(opp(corners[opi + 1]) == UInt32(c), "wrong opp.opp at corner $c")
+        D && _dcheck(opi >= 0 && opi < n, "opposite corner out of range at corner $c")
+        D && _dcheck(opp(corners[opi + 1]) == UInt32(c), "wrong opp.opp at corner $c")
         b = Int(basecorner(c))
         for j in 0:3
             j == index(c) && continue
             k = _in_opp(corners, j, c)
             ki = Int(k)
-            _dcheck(ki >= 0 && ki < n, "in_opp out of range at corner $c")
-            _dcheck(vertex(corners[b + j + 1]) == vertex(corners[ki + 1]),
+            D && _dcheck(ki >= 0 && ki < n, "in_opp out of range at corner $c")
+            D && _dcheck(vertex(corners[b + j + 1]) == vertex(corners[ki + 1]),
                     "shared face mismatch at corner $c, local vertex $j")
         end
     end
@@ -928,16 +848,16 @@ end
     any(iszero, tetra_vertices) && return nothing
 
     sortedv = sort(collect(tetra_vertices))
-    _dcheck(Set((tetra_vertices[1], tetra_vertices[2])) == Set((sortedv[1], sortedv[2])),
+    D && _dcheck(Set((tetra_vertices[1], tetra_vertices[2])) == Set((sortedv[1], sortedv[2])),
             "finite tetra has wrong leading vertex order")
-    _dcheck(tetra_vertices[3] == sortedv[3], "finite tetra has wrong third vertex order")
-    _dcheck(tetra_vertices[4] == sortedv[4], "finite tetra has wrong fourth vertex order")
+    D && _dcheck(tetra_vertices[3] == sortedv[3], "finite tetra has wrong third vertex order")
+    D && _dcheck(tetra_vertices[4] == sortedv[4], "finite tetra has wrong fourth vertex order")
 
     a = vertices[Int(tetra_vertices[1]) + 1]
     b = vertices[Int(tetra_vertices[2]) + 1]
     c = vertices[Int(tetra_vertices[3]) + 1]
     d = vertices[Int(tetra_vertices[4]) + 1]
-    _dcheck(_orient4(a, b, c, d) > 0.0, "finite tetra has non-positive orientation")
+    D && _dcheck(_orient4(a, b, c, d) > 0.0, "finite tetra has non-positive orientation")
     return nothing
 end
 

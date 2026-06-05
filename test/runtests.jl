@@ -29,6 +29,40 @@ using Del3D
     )
 end
 
+@testset "Stack32" begin
+    s = Del3D.Stack32(3)
+
+    @test isempty(s)
+    @test s.top == 0
+    @test length(s.data) == 3
+
+    @test push!(s, UInt32(11)) === s
+    @test push!(s, UInt32(22)) === s
+    @test push!(s, UInt32(33)) === s
+    @test !isempty(s)
+    @test s.top == 3
+
+    @test pop!(s) == UInt32(33)
+    @test pop!(s) == UInt32(22)
+    @test s.top == 1
+
+    @test empty!(s) === s
+    @test isempty(s)
+    @test s.top == 0
+
+    @test push!(s, UInt32(44)) === s
+    @test pop!(s) == UInt32(44)
+    @test isempty(s)
+
+    if Del3D.D
+        @test_throws ArgumentError pop!(s)
+
+        s2 = Del3D.Stack32(1)
+        @test push!(s2, UInt32(55)) === s2
+        @test_throws ArgumentError push!(s2, UInt32(66))
+    end
+end
+
 @inline function orient3(a::Del3D.Vertex, b::Del3D.Vertex, c::Del3D.Vertex, d::Del3D.Vertex)
     ux = b.x - a.x; uy = b.y - a.y; uz = b.z - a.z
     vx = c.x - a.x; vy = c.y - a.y; vz = c.z - a.z
